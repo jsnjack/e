@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -163,13 +164,40 @@ func checkInPlaceUpdate(t *testing.T) {
 	view.Show(renderPage(t, "First"), "")
 	waitFor(t, view, "shell load", func() bool { return view.loaded })
 	view.evaluate("window.scrollTo(0, 600);")
-	probe(t, view, "scroll", "String(window.scrollY)", "600")
+	scrolled := scrollPosition(t, view)
+	if scrolled == 0 {
+		t.Fatal("the page did not scroll")
+	}
 
 	view.Show(renderPage(t, "Second"), "")
 	if !view.loaded {
 		t.Fatal("same-base update started a full load")
 	}
-	probe(t, view, "in-place update", "document.querySelector('h1').textContent + '|' + window.scrollY", "Second|600")
+	probe(t, view, "in-place update", "document.querySelector('h1').textContent + '|' + window.scrollY",
+		"Second|"+strconv.Itoa(scrolled))
+}
+
+// scrollPosition reads window.scrollY once it holds still. WebKit can reach
+// a scroll position over several frames, or settle a few pixels short of
+// it, as it did at 597 for 600 in a container without a GPU.
+func scrollPosition(t *testing.T, view *View) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	previous := -1
+	for time.Now().Before(deadline) {
+		view.evaluate("document.title = 'y' + window.scrollY;")
+		spin(100*time.Millisecond, func() bool { return false })
+		y, err := strconv.Atoi(strings.TrimPrefix(title(view), "y"))
+		if err == nil && y == previous {
+			return y
+		}
+		previous = y
+		if err != nil {
+			previous = -1
+		}
+	}
+	t.Fatalf("timed out waiting for the scroll to settle; title is %q", title(view))
+	return 0
 }
 
 func checkUpdateDuringFirstLoad(t *testing.T) {
@@ -218,11 +246,21 @@ func renderPage(t *testing.T, heading string) Page {
 }
 
 // probe evaluates expression and reads its value back through document.title,
-// because the bridge evaluates scripts without a result callback.
+// because the bridge evaluates scripts without a result callback. It
+// evaluates again every 100 ms until the value is want, for a page that
+// takes a few frames to get there.
 func probe(t *testing.T, view *View, what, expression, want string) {
 	t.Helper()
-	view.evaluate("document.title = " + expression + ";")
-	waitFor(t, view, what, func() bool { return title(view) == want })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		view.evaluate("document.title = " + expression + ";")
+		if spin(100*time.Millisecond, func() bool { return title(view) == want }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; title is %q", what, title(view))
+		}
+	}
 }
 
 func title(view *View) string {
@@ -232,13 +270,22 @@ func title(view *View) string {
 
 func waitFor(t *testing.T, view *View, what string, done func() bool) {
 	t.Helper()
+	if !spin(10*time.Second, done) {
+		t.Fatalf("timed out waiting for %s; title is %q", what, title(view))
+	}
+}
+
+// spin runs the main loop until done reports true or within passes, and
+// reports whether done did.
+func spin(within time.Duration, done func() bool) bool {
 	context := glib.MainContextDefault()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(within)
 	for !done() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s; title is %q", what, title(view))
+			return false
 		}
 		context.Iteration(false)
 		time.Sleep(5 * time.Millisecond)
 	}
+	return true
 }
