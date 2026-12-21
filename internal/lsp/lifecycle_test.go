@@ -16,7 +16,11 @@ const fakeServerEnv = "E_LSP_FAKE_SERVER"
 // TestMain lets the test binary act as a scripted language server.
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(fakeServerEnv); mode != "" {
-		runFakeServer(mode)
+		if mode == "actions" {
+			runActionsServer()
+		} else {
+			runFakeServer(mode)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -69,7 +73,7 @@ func fakeClient(t *testing.T, mode string) *Client {
 		t.Fatal(err)
 	}
 	t.Setenv(fakeServerEnv, mode)
-	return New(executable, nil, t.TempDir(), nil)
+	return New(Config{Command: executable, Root: t.TempDir()})
 }
 
 func waitExited(t *testing.T, client *Client, within time.Duration) {
@@ -110,6 +114,11 @@ func TestCloseStopsServer(t *testing.T) {
 			}
 			wg.Wait()
 			waitExited(t, client, test.within)
+			select {
+			case <-client.Stopped():
+			case <-time.After(time.Second):
+				t.Fatal("Stopped was not closed after the server was reaped")
+			}
 			client.Close()
 			if err := client.Change("file:///x", 2, nil); err == nil {
 				t.Fatal("change after close succeeded")
@@ -140,6 +149,11 @@ func TestInitializeTimesOut(t *testing.T) {
 func TestStartAfterCloseFails(t *testing.T) {
 	client := fakeClient(t, "cooperative")
 	client.Close()
+	select {
+	case <-client.Stopped():
+	default:
+		t.Fatal("Stopped was not closed for a client that never started")
+	}
 	if err := client.Start(context.Background()); err == nil {
 		t.Fatal("Start succeeded after Close")
 	}

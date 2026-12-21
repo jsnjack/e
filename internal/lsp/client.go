@@ -1,5 +1,7 @@
 // Package lsp implements the dependency-free subset of the Language Server
-// Protocol needed for completion and diagnostics.
+// Protocol that e uses: document sync, completion, diagnostics, hover, code
+// actions and commands, and the server's requests to apply an edit, open a
+// document, and show a message.
 package lsp
 
 import (
@@ -39,12 +41,21 @@ type Change struct {
 	Text  string `json:"text"`
 }
 
-// Diagnostic is a language-server problem marker.
+// Diagnostic severities.
+const (
+	SeverityError   = 1
+	SeverityWarning = 2
+)
+
+// Diagnostic is a language-server problem marker. Code and Data are kept as
+// the server sent them, so a code-action request can return them unchanged.
 type Diagnostic struct {
-	Range    Range  `json:"range"`
-	Severity int    `json:"severity,omitempty"`
-	Message  string `json:"message"`
-	Source   string `json:"source,omitempty"`
+	Range    Range           `json:"range"`
+	Severity int             `json:"severity,omitempty"`
+	Code     json.RawMessage `json:"code,omitempty"`
+	Source   string          `json:"source,omitempty"`
+	Message  string          `json:"message"`
+	Data     json.RawMessage `json:"data,omitempty"`
 }
 
 // Completion is a language-server completion item.
@@ -86,11 +97,58 @@ type timeouts struct {
 	exit       time.Duration
 }
 
+// MessageType is the kind of a window/showMessage notification.
+type MessageType int
+
+// Message types, from the most to the least severe.
+const (
+	MessageError   MessageType = 1
+	MessageWarning MessageType = 2
+	MessageInfo    MessageType = 3
+	MessageLog     MessageType = 4
+)
+
+// Message is a window/showMessage notification. DuringCommand is set when
+// it arrives while a command or code-action resolve that e sent is running,
+// so the message is the answer to something the person asked for.
+type Message struct {
+	Type          MessageType
+	Text          string
+	DuringCommand bool
+}
+
+// Handler receives what a language server sends on its own. The client calls
+// each function on its reader goroutine, so a function must return quickly;
+// ApplyEdit and ShowDocument answer through reply, once, from any goroutine.
+// A nil function declines: the client then does not advertise the feature.
+type Handler struct {
+	Diagnostics  func(uri string, diagnostics []Diagnostic)
+	ShowMessage  func(message Message)
+	ApplyEdit    func(edit WorkspaceEdit, reply func(applied bool, reason string))
+	ShowDocument func(uri string, takeFocus bool, reply func(success bool))
+}
+
+// Config names the server to run and who answers it.
+type Config struct {
+	Command string
+	Args    []string
+	// Root is the project folder sent as rootUri.
+	Root string
+	// ClientVersion is e's version, sent in clientInfo.
+	ClientVersion string
+	Handler       Handler
+}
+
+// clientName is how e introduces itself in clientInfo.
+const clientName = "e"
+
 // Client owns one language-server subprocess.
 type Client struct {
-	command string
-	args    []string
-	rootURI string
+	command       string
+	args          []string
+	rootURI       string
+	clientVersion string
+	handler       Handler
 
 	// stateMu orders Start against Close so a closed client never launches.
 	stateMu sync.Mutex
@@ -105,15 +163,22 @@ type Client struct {
 	running     bool
 	queueSignal chan struct{}
 
-	nextID      atomic.Int64
-	pendMu      sync.Mutex
-	pending     map[int64]chan response
-	diagnostics func(string, []Diagnostic)
-	done        chan struct{}
-	closeOnce   sync.Once
-	waitOnce    sync.Once
-	exited      chan struct{}
-	timeouts    timeouts
+	nextID    atomic.Int64
+	pendMu    sync.Mutex
+	pending   map[int64]chan response
+	done      chan struct{}
+	closeOnce sync.Once
+	waitOnce  sync.Once
+	exited    chan struct{}
+	stopped   chan struct{}
+	timeouts  timeouts
+
+	// What the server said it provides in its initialize result.
+	hoverProvider      atomic.Bool
+	codeActionProvider atomic.Bool
+	resolveProvider    atomic.Bool
+	// commands counts the commands and resolves e is waiting for.
+	commands atomic.Int32
 }
 
 type outbound struct {
@@ -122,12 +187,13 @@ type outbound struct {
 }
 
 // New constructs a client. Start must be called before document operations.
-func New(command string, args []string, root string, diagnostics func(string, []Diagnostic)) *Client {
-	rootURI := FileURI(root)
+func New(config Config) *Client {
 	return &Client{
-		command: command, args: append([]string(nil), args...), rootURI: rootURI,
-		pending: make(map[int64]chan response), diagnostics: diagnostics,
-		done: make(chan struct{}), queueSignal: make(chan struct{}, 1), exited: make(chan struct{}),
+		command: config.Command, args: append([]string(nil), config.Args...), rootURI: FileURI(config.Root),
+		clientVersion: config.ClientVersion, handler: config.Handler,
+		pending: make(map[int64]chan response),
+		done:    make(chan struct{}), queueSignal: make(chan struct{}, 1),
+		exited: make(chan struct{}), stopped: make(chan struct{}),
 		timeouts: timeouts{defaultInitializeTimeout, defaultShutdownTimeout, defaultExitTimeout},
 	}
 }
@@ -149,24 +215,91 @@ func (c *Client) Start(ctx context.Context) error {
 	initCtx, cancel := context.WithTimeout(ctx, c.timeouts.initialize)
 	defer cancel()
 	var initialized json.RawMessage
-	if err := c.call(initCtx, "initialize", map[string]any{
-		"processId": osProcessID(), "rootUri": c.rootURI,
-		"capabilities": map[string]any{
-			"textDocument": map[string]any{
-				"synchronization": map[string]any{"didSave": true},
-				"completion":      map[string]any{"completionItem": map[string]any{"snippetSupport": false}},
-			},
-		},
-	}, &initialized); err != nil {
+	if err := c.call(initCtx, "initialize", c.initializeParams(), &initialized); err != nil {
 		c.Close()
 		return fmt.Errorf("initialize language server: %w", err)
 	}
+	c.readServerCapabilities(initialized)
 	if err := c.notify("initialized", map[string]any{}); err != nil {
 		c.Close()
 		return fmt.Errorf("notify initialized: %w", err)
 	}
 	return nil
 }
+
+func (c *Client) initializeParams() map[string]any {
+	info := map[string]any{"name": clientName}
+	if c.clientVersion != "" {
+		info["version"] = c.clientVersion
+	}
+	workspace := map[string]any{}
+	if c.handler.ApplyEdit != nil {
+		workspace["applyEdit"] = true
+		workspace["workspaceEdit"] = map[string]any{"documentChanges": true}
+	}
+	window := map[string]any{}
+	if c.handler.ShowDocument != nil {
+		window["showDocument"] = map[string]any{"support": true}
+	}
+	return map[string]any{
+		"processId": osProcessID(), "rootUri": c.rootURI, "clientInfo": info,
+		"capabilities": map[string]any{
+			"general": map[string]any{"positionEncodings": []string{"utf-16"}},
+			"textDocument": map[string]any{
+				"synchronization":    map[string]any{"didSave": true},
+				"completion":         map[string]any{"completionItem": map[string]any{"snippetSupport": false}},
+				"hover":              map[string]any{"contentFormat": []string{"plaintext"}},
+				"publishDiagnostics": map[string]any{},
+				"codeAction": map[string]any{
+					"codeActionLiteralSupport": map[string]any{"codeActionKind": map[string]any{"valueSet": codeActionKinds}},
+					"isPreferredSupport":       true,
+					"disabledSupport":          true,
+					"dataSupport":              true,
+					"resolveSupport":           map[string]any{"properties": []string{"edit"}},
+				},
+			},
+			"workspace": workspace,
+			"window":    window,
+		},
+	}
+}
+
+// codeActionKinds are the kinds e lists in its menu; servers leave out
+// actions of other kinds.
+var codeActionKinds = []string{"", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+	"refactor.rewrite", "source", "source.organizeImports", "source.fixAll"}
+
+// readServerCapabilities records which of e's requests the server answers.
+// A provider is either true or an options object.
+func (c *Client) readServerCapabilities(raw json.RawMessage) {
+	var result struct {
+		Capabilities struct {
+			HoverProvider      json.RawMessage `json:"hoverProvider"`
+			CodeActionProvider json.RawMessage `json:"codeActionProvider"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		slog.Debug("decode language-server capabilities", "command", c.command, "err", err)
+		return
+	}
+	provided := func(raw json.RawMessage) bool {
+		return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
+	}
+	c.hoverProvider.Store(provided(result.Capabilities.HoverProvider))
+	c.codeActionProvider.Store(provided(result.Capabilities.CodeActionProvider))
+	var options struct {
+		ResolveProvider bool `json:"resolveProvider"`
+	}
+	if raw := result.Capabilities.CodeActionProvider; len(raw) > 0 && raw[0] == '{' && json.Unmarshal(raw, &options) == nil {
+		c.resolveProvider.Store(options.ResolveProvider)
+	}
+}
+
+// HasHover reports whether the server answers hover requests.
+func (c *Client) HasHover() bool { return c.hoverProvider.Load() }
+
+// HasCodeActions reports whether the server answers code-action requests.
+func (c *Client) HasCodeActions() bool { return c.codeActionProvider.Load() }
 
 func (c *Client) launch(ctx context.Context) (io.Reader, io.Reader, error) {
 	c.stateMu.Lock()
@@ -206,6 +339,7 @@ func (c *Client) launch(ctx context.Context) (io.Reader, io.Reader, error) {
 // Start. The first call marks the client closed so a later Start fails. If the
 // process is running, a goroutine sends shutdown (2 s timeout) and exit, waits
 // up to 2 s for the process to exit, kills it otherwise, and reaps it.
+// Stopped is closed when that is done.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		c.stateMu.Lock()
@@ -213,11 +347,18 @@ func (c *Client) Close() {
 		cmd := c.cmd
 		c.stateMu.Unlock()
 		if cmd == nil {
+			close(c.stopped)
 			return
 		}
-		go c.stop(cmd)
+		go func() {
+			c.stop(cmd)
+			close(c.stopped)
+		}()
 	})
 }
+
+// Stopped is closed once Close has stopped and reaped the server.
+func (c *Client) Stopped() <-chan struct{} { return c.stopped }
 
 func (c *Client) stop(cmd *exec.Cmd) {
 	select {
@@ -531,13 +672,22 @@ func (c *Client) handle(body []byte) {
 			default:
 			}
 		}
-	case message.Method == "textDocument/publishDiagnostics" && c.diagnostics != nil:
+	case message.Method == "textDocument/publishDiagnostics" && c.handler.Diagnostics != nil:
 		var params struct {
 			URI         string       `json:"uri"`
 			Diagnostics []Diagnostic `json:"diagnostics"`
 		}
 		if err := json.Unmarshal(message.Params, &params); err == nil {
-			c.diagnostics(params.URI, params.Diagnostics)
+			c.handler.Diagnostics(params.URI, params.Diagnostics)
+		}
+	case message.Method == "window/showMessage" && c.handler.ShowMessage != nil:
+		// The text can be a value the person asked to reveal: never log it.
+		var params struct {
+			Type    MessageType `json:"type"`
+			Message string      `json:"message"`
+		}
+		if err := json.Unmarshal(message.Params, &params); err == nil {
+			c.handler.ShowMessage(Message{Type: params.Type, Text: params.Message, DuringCommand: c.commands.Load() > 0})
 		}
 	}
 }
@@ -545,6 +695,14 @@ func (c *Client) handle(body []byte) {
 // answerServerRequest replies to a server-to-client request. Servers such as
 // gopls block until these requests are answered.
 func (c *Client) answerServerRequest(request response) {
+	switch {
+	case request.Method == "workspace/applyEdit" && c.handler.ApplyEdit != nil:
+		c.applyEdit(request)
+		return
+	case request.Method == "window/showDocument" && c.handler.ShowDocument != nil:
+		c.showDocument(request)
+		return
+	}
 	reply := map[string]any{"jsonrpc": "2.0", "id": request.ID}
 	switch request.Method {
 	case "workspace/configuration":
@@ -563,6 +721,52 @@ func (c *Client) answerServerRequest(request response) {
 	}
 	if err := c.enqueue(outbound{message: reply}); err != nil {
 		slog.Debug("answer language-server request", "method", request.Method, "err", err)
+	}
+}
+
+// applyEdit hands a workspace/applyEdit request to the handler and replies
+// with its answer.
+func (c *Client) applyEdit(request response) {
+	var params struct {
+		Edit WorkspaceEdit `json:"edit"`
+	}
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		c.reply(request.ID, map[string]any{"applied": false, "failureReason": "e could not read the edit"})
+		return
+	}
+	var once sync.Once
+	c.handler.ApplyEdit(params.Edit, func(applied bool, reason string) {
+		once.Do(func() {
+			result := map[string]any{"applied": applied}
+			if !applied && reason != "" {
+				result["failureReason"] = reason
+			}
+			c.reply(request.ID, result)
+		})
+	})
+}
+
+// showDocument hands a window/showDocument request for a file to the
+// handler. e opens no external programs, so it declines other documents.
+func (c *Client) showDocument(request response) {
+	var params struct {
+		URI       string `json:"uri"`
+		External  bool   `json:"external"`
+		TakeFocus bool   `json:"takeFocus"`
+	}
+	if err := json.Unmarshal(request.Params, &params); err != nil || params.External || !strings.HasPrefix(params.URI, "file:") {
+		c.reply(request.ID, map[string]any{"success": false})
+		return
+	}
+	var once sync.Once
+	c.handler.ShowDocument(params.URI, params.TakeFocus, func(success bool) {
+		once.Do(func() { c.reply(request.ID, map[string]any{"success": success}) })
+	})
+}
+
+func (c *Client) reply(id json.RawMessage, result any) {
+	if err := c.enqueue(outbound{message: map[string]any{"jsonrpc": "2.0", "id": id, "result": result}}); err != nil {
+		slog.Debug("reply to language-server request", "command", c.command, "err", err)
 	}
 }
 

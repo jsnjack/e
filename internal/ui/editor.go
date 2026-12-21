@@ -1097,7 +1097,10 @@ func (d *editorDocument) startLSP() {
 	if session == nil {
 		ctx, cancel := context.WithCancel(d.window.ctx)
 		session = &lspSession{
-			key: key, client: lsp.New(command, args, root, d.window.setDiagnostics),
+			key: key, client: lsp.New(lsp.Config{
+				Command: command, Args: args, Root: root, ClientVersion: d.window.options.Version,
+				Handler: lsp.Handler{Diagnostics: d.window.setDiagnostics},
+			}),
 			cancel: cancel, docs: make(map[*editorDocument]bool),
 		}
 		d.window.lspSessions[key] = session

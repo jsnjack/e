@@ -162,7 +162,7 @@ func (w *gatedWriter) frames(t *testing.T) []map[string]any {
 }
 
 func runningClient(stdin io.WriteCloser) *Client {
-	client := New("fake", nil, ".", nil)
+	client := New(Config{Command: "fake", Root: "."})
 	client.stdin = stdin
 	client.running = true
 	return client
