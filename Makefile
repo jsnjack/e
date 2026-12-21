@@ -30,8 +30,12 @@ test:
 	go test $(PKG)
 
 # GTK tests run in a headless Wayland session; E_TEST_VISIBLE=1 shows them.
+# TestTuckRuntime runs in a process of its own: in headless Weston, which has
+# no seat, GTK closes a window's popovers as they open once another window of
+# the same process was destroyed. -v shows when it skips without tuck.
 test-ui:
 	E_UI_RUNTIME_TEST=1 scripts/headless.sh go test ./internal/ui -run 'TestEditorRuntimeSmoke|TestProjectTreeRuntime|TestGitDiffRuntime|TestFolderSearchRuntime|TestSessionRuntime' -count=1
+	E_UI_RUNTIME_TEST=1 scripts/headless.sh go test ./internal/ui -run TestTuckRuntime -count=1 -v
 	E_PREVIEW_RUNTIME_TEST=1 scripts/headless.sh go test ./internal/markdownpreview -run TestWebKitRuntime -count=1
 
 vet:

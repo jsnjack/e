@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/diamondburned/gotk4-adwaita/pkg/adw"
 	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
@@ -20,6 +21,7 @@ import (
 	"github.com/jsnjack/e/internal/dispatch"
 	"github.com/jsnjack/e/internal/document"
 	"github.com/jsnjack/e/internal/logging"
+	"github.com/jsnjack/e/internal/lsp"
 	"github.com/jsnjack/e/internal/recent"
 )
 
@@ -337,6 +339,9 @@ func (w *window) build() {
 		if w.forceClose {
 			return false
 		}
+		if w.confirmUnsavedPrivateCopies(w.win.Close) {
+			return true
+		}
 		if err := w.persistSession(true); err != nil {
 			w.confirmCloseWithoutSession(err)
 			return true
@@ -414,6 +419,9 @@ func (w *window) registerActions() {
 			doc.requestLSPCompletion()
 		}
 	}, "<Control>space")
+	// Ctrl+K Ctrl+I and the editor's Ctrl+. run these; see keyPressed.
+	w.action("show-hover", w.showHover)
+	w.action("code-actions", w.showCodeActions)
 	w.action("select-next", func() {
 		if doc := w.active(); doc != nil {
 			doc.selectNextOccurrence()
@@ -475,6 +483,10 @@ func (w *window) keyPressed(keyval, _ uint, state gdk.ModifierType) bool {
 		}
 		if ctrl && !shift && !alt && !super && lower == gdk.KEY_o {
 			w.chooseFolder()
+			return true
+		}
+		if ctrl && !shift && !alt && !super && lower == gdk.KEY_i {
+			w.showHover()
 			return true
 		}
 	}
@@ -599,12 +611,33 @@ func (w *window) stop() {
 			slog.Warn("save session", "err", err)
 		}
 	}
+	clients := make([]*lsp.Client, 0, len(w.lspSessions))
+	for _, session := range w.lspSessions {
+		clients = append(clients, session.client)
+	}
 	w.cancel()
 	if w.activity != nil {
 		w.activity.destroy()
 	}
 	for _, doc := range w.documents {
 		doc.close()
+	}
+	waitForLanguageServers(clients, languageServerStopWait)
+}
+
+// languageServerStopWait bounds how long quitting waits for language
+// servers to exit by themselves; tuck removes its private copies then.
+const languageServerStopWait = 3 * time.Second
+
+func waitForLanguageServers(clients []*lsp.Client, within time.Duration) {
+	deadline := time.After(within)
+	for _, client := range clients {
+		select {
+		case <-client.Stopped():
+		case <-deadline:
+			slog.Debug("language servers still stopping", "count", len(clients))
+			return
+		}
 	}
 }
 
@@ -1023,6 +1056,15 @@ func (w *window) toast(message string) {
 	w.toastOverlay.AddToast(toast)
 }
 
+// newPlainToast makes a toast that shows text as written, for text from
+// another program that may hold markup characters.
+func newPlainToast(text string) *adw.Toast {
+	toast := adw.NewToast(text)
+	toast.SetUseMarkup(false)
+	toast.SetTimeout(5)
+	return toast
+}
+
 func (w *window) updateTitle(doc *editorDocument) {
 	w.activity.updateDocument(doc)
 	if doc == nil {
@@ -1032,8 +1074,8 @@ func (w *window) updateTitle(doc *editorDocument) {
 	}
 	w.title.SetTitle(doc.title())
 	subtitle := doc.path
-	if doc.diagnostics > 0 {
-		subtitle = fmt.Sprintf("%s · %d diagnostics", subtitle, doc.diagnostics)
+	if count := doc.diagnosticCount(); count > 0 {
+		subtitle = fmt.Sprintf("%s · %d diagnostics", subtitle, count)
 	}
 	w.title.SetSubtitle(subtitle)
 }
@@ -1058,7 +1100,9 @@ func (w *window) sessionSnapshots() []document.Snapshot {
 	for index := 0; index < w.tabs.NPages(); index++ {
 		page := w.tabs.NthPage(index)
 		doc := w.documentForPage(page)
-		if doc == nil || doc.path == "" && !doc.loading && doc.buffer.CharCount() == 0 {
+		// Private copies hold plaintext secrets, so no recovery copy of
+		// them is written.
+		if doc == nil || doc.privateCopy || doc.path == "" && !doc.loading && doc.buffer.CharCount() == 0 {
 			continue
 		}
 		snapshot := doc.snapshot()

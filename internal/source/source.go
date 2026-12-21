@@ -315,6 +315,11 @@ static void bridge_unref(void *object) {
   if (object) g_object_unref(object);
 }
 
+static void bridge_set_underline_color(uintptr_t tag, float red, float green, float blue, float alpha) {
+  GdkRGBA color = {red, green, blue, alpha};
+  g_object_set((gpointer)tag, "underline-rgba", &color, NULL);
+}
+
 static GtkTextView *bridge_text_view(uintptr_t pointer) {
   return (GtkTextView *)pointer;
 }
@@ -478,6 +483,14 @@ func (v *View) SetDiffMarks(marks []DiffMark) bool {
 	ok := C.bridge_set_diff(v.native(), pointer, C.int(len(marks))) != 0
 	runtime.KeepAlive(v)
 	return ok
+}
+
+// SetUnderlineColor sets the colour of a text tag's underline. gotk4 cannot
+// set a GdkRGBA property, so the bridge does.
+func SetUnderlineColor(tag *gtk.TextTag, color *gdk.RGBA) {
+	C.bridge_set_underline_color(C.uintptr_t(glib.BaseObject(tag).Native()),
+		C.float(color.Red()), C.float(color.Green()), C.float(color.Blue()), C.float(color.Alpha()))
+	runtime.KeepAlive(tag)
 }
 
 // Close releases native helper objects owned by this wrapper.

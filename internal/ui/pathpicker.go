@@ -473,7 +473,7 @@ func pathKey(path string) []rune {
 // saves the store in the background.
 func (w *window) rememberPath(path string, dir bool) {
 	abs, err := filepath.Abs(path)
-	if err != nil {
+	if err != nil || isPrivateCopy(abs) {
 		return
 	}
 	w.recent = recent.Add(w.recent, abs, dir, time.Now())

@@ -62,6 +62,12 @@ func (w *window) setProjectRoot(path string) {
 		w.toast("Couldn’t open project folder")
 		return
 	}
+	// Switching folders closes the tabs, and private copies have no
+	// recovery copy to bring back.
+	if w.sessionFolder != "" && root != w.sessionFolder &&
+		w.confirmUnsavedPrivateCopies(func() { w.setProjectRoot(path) }) {
+		return
+	}
 	if !w.switchSession(root) {
 		return
 	}

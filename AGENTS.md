@@ -51,6 +51,14 @@ editing, EditorConfig support, and availability-aware AI autocomplete.
   Saved Tabs closes every other tab.
 - Unsaved text reaches the session a few seconds after each edit, and a tab
   that is still loading keeps its last session state.
+- In a repository with `.tuck/keyring.yaml`, YAML, JSON, TOML and `.env`
+  files also open in `tuck lsp` (`internal/ui/tuck.go`), one process per
+  repository. A file's link to each server keeps its own version and
+  diagnostics, which are merged and drawn as wavy underlines. Ctrl+K Ctrl+I
+  shows hover and Ctrl+. code actions, in popovers at the caret. A tuck
+  private copy (under `$XDG_RUNTIME_DIR/tuck`) holds plaintext secrets: it
+  talks only to the tuck process that opened it, and never reaches the
+  session, recent files or AI. Never log a server message or document text.
 - `internal/source` is the small dynamic cgo bridge to GtkSourceView 5 and
   libspelling. It wraps objects as their GTK base types for gotk4, and
   subclasses the source view to draw ghost text and secondary carets.
@@ -65,8 +73,12 @@ editing, EditorConfig support, and availability-aware AI autocomplete.
   renders it in a persistent bottom status bar with an activity-history panel.
 - `internal/lsp` is a dependency-free JSON-RPC client for configured language
   servers. The UI shares one process per project root, language, and command;
-  pipe writes go through an unbounded FIFO away from GTK's main thread. The
-  client answers server requests and reaps the process on close.
+  pipe writes go through an unbounded FIFO away from GTK's main thread. It
+  requests hover, code actions and commands, and hands the server's
+  applyEdit, showDocument and showMessage to a handler that the UI answers
+  on the GTK thread. Close lets the server exit by itself before killing it;
+  the UI never cancels a server's context first, because tuck removes its
+  private copies only on a clean exit.
 - `internal/markdownpreview` renders Markdown in a lazily loaded WebKitGTK view
   and replaces the page body in place after the first load.
 - `internal/workspace` lists project files for Quick Open, through
@@ -84,7 +96,8 @@ editing, EditorConfig support, and availability-aware AI autocomplete.
   builds the RPM and tarball into `dist/` and publishes them with grm.
 - `make test-ui` exercises GTK actions, shortcuts, tabs, editing, disk I/O, the
   file tree, the path picker, change bars, folder search, per-folder sessions,
-  and Markdown preview.
+  Markdown preview, and tuck against a real `tuck lsp` (`E_TEST_TUCK` names
+  the binary; the test skips without one).
   `scripts/headless.sh` runs it in a private headless Weston session with
   its own runtime directory and D-Bus session bus;
   `E_TEST_VISIBLE=1` uses the desktop instead. `E_TEST_SCREENSHOTS=<dir>`

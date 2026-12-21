@@ -71,11 +71,10 @@ type editorDocument struct {
 	fromSession bool
 	// recovered marks unsaved text restored from an earlier session, until
 	// it is saved or discarded.
-	recovered   bool
-	closed      bool
-	revision    uint64
-	bulkEdit    bool
-	diagnostics int
+	recovered bool
+	closed    bool
+	revision  uint64
+	bulkEdit  bool
 
 	completionTimer  *time.Timer
 	completionCancel context.CancelFunc
@@ -94,15 +93,24 @@ type editorDocument struct {
 	saveRunning bool
 	saveQueue   []*saveRequest
 
-	lspClient  *lsp.Client
-	lspURI     string
-	lspLang    string
-	lspSession string
-	lspReady   bool
-	lspOpening bool
-	lspVer     int
-	watching   bool
-	diskWarn   bool
+	// lsp holds the document's connections to language servers: its
+	// language's own server and tuck's.
+	lsp []*lspLink
+	// privateCopy marks a file that tuck opened with plaintext values, and
+	// lspOwner is the tuck session that opened it (see tuck.go).
+	privateCopy bool
+	lspOwner    *lspSession
+	// diagnosticTags underline errors and warnings.
+	diagnosticTags [2]*gtk.TextTag
+	// caretPopover shows hover text and server messages at the caret.
+	caretPopover *gtk.Popover
+	caretLabel   *gtk.Label
+	actionMenu   *gtk.Popover
+	// lspRequestGen discards hover and code-action answers that a newer
+	// request replaced.
+	lspRequestGen uint64
+	watching      bool
+	diskWarn      bool
 
 	diff diffState
 
@@ -140,6 +148,20 @@ type lspSession struct {
 	cancel context.CancelFunc
 	docs   map[*editorDocument]bool
 	ready  bool
+	// tuck marks the session of tuck lsp, which answers no completion.
+	tuck bool
+}
+
+// lspLink is a document's connection to one language server. version is
+// the document version last sent to that server.
+type lspLink struct {
+	session     *lspSession
+	uri         string
+	language    string
+	ready       bool
+	opening     bool
+	version     int
+	diagnostics []lsp.Diagnostic
 }
 
 func (w *window) newDocument(snapshot *document.Snapshot) *editorDocument {
@@ -233,6 +255,7 @@ func (d *editorDocument) connectSignals() {
 			return
 		}
 		d.revision++
+		d.closeCaretPopover()
 		d.window.scheduleSessionSave()
 		d.scheduleDiff()
 		if d.transformCancel != nil {
@@ -261,6 +284,7 @@ func (d *editorDocument) connectSignals() {
 		// behind after keyboard navigation.
 		if mark != nil && mark.Name() == "insert" {
 			d.dismissCompletion()
+			d.closeCaretPopover()
 		}
 	})
 	// Typing moves the caret by mark gravity, which emits no mark-set, so the
@@ -279,27 +303,20 @@ func (d *editorDocument) connectSignals() {
 		if !d.loading {
 			d.scheduleBrandRange(location.Offset()-1, location.Offset()+utf8.RuneCountInString(text)+1)
 		}
-		if d.loading || !d.lspReady {
+		if d.loading || !d.lspReady() {
 			return
 		}
-		d.lspVer++
 		position := d.lspPosition(location)
-		if err := d.lspClient.Change(d.lspURI, d.lspVer, []lsp.Change{{Range: &lsp.Range{Start: position, End: position}, Text: text}}); err != nil {
-			slog.Debug("LSP insert change", "err", err)
-		}
+		d.notifyLSPChange(lsp.Change{Range: &lsp.Range{Start: position, End: position}, Text: text})
 	})
 	d.buffer.ConnectDeleteRange(func(start, end *gtk.TextIter) {
 		if !d.loading {
 			d.scheduleBrandRange(start.Offset()-1, start.Offset()+2)
 		}
-		if d.loading || !d.lspReady {
+		if d.loading || !d.lspReady() {
 			return
 		}
-		d.lspVer++
-		change := lsp.Change{Range: &lsp.Range{Start: d.lspPosition(start), End: d.lspPosition(end)}, Text: ""}
-		if err := d.lspClient.Change(d.lspURI, d.lspVer, []lsp.Change{change}); err != nil {
-			slog.Debug("LSP delete change", "err", err)
-		}
+		d.notifyLSPChange(lsp.Change{Range: &lsp.Range{Start: d.lspPosition(start), End: d.lspPosition(end)}, Text: ""})
 	})
 
 	keys := gtk.NewEventControllerKey()
@@ -324,8 +341,18 @@ func (d *editorDocument) keyPressed(keyval, _ uint, state gdk.ModifierType) bool
 	if len(d.multiCursors) > 1 && d.editMultiple(keyval, state) {
 		return true
 	}
+	// Ctrl+. is GtkTextView's emoji chooser, which Ctrl+; still opens. It
+	// is handled here rather than as a window shortcut so that text entries
+	// keep it.
+	if modifiers == gdk.ControlMask && keyval == gdk.KEY_period {
+		d.showCodeActions()
+		return true
+	}
 	switch keyval {
 	case gdk.KEY_Escape:
+		if d.closeCaretPopover() {
+			return true
+		}
 		if d.ghostText != "" {
 			d.dismissCompletion()
 			return true
@@ -370,6 +397,10 @@ func (d *editorDocument) updatePresentation() {
 	}
 	d.page.SetTitle(d.title())
 	d.page.SetTooltip(d.path)
+	if d.privateCopy {
+		d.page.SetIcon(gio.NewThemedIcon(privateCopyIcon))
+		d.page.SetTooltip(d.path + "\n" + privateCopyTooltip)
+	}
 	switch {
 	case d.recovered:
 		d.page.SetIndicatorIcon(gio.NewThemedIcon(unsavedIcon))
@@ -740,12 +771,10 @@ func (d *editorDocument) runNextSave() {
 			d.view.SetLanguage(request.path, "")
 			d.updatePresentation()
 			operation.Finish(humanByteCount(len(request.prepared)), "", false)
-			if d.lspClient == nil {
+			if len(d.lsp) == 0 {
 				d.startLSP()
-			} else if oldPath == request.path && d.lspReady {
-				if err := d.lspClient.Save(d.lspURI); err != nil {
-					slog.Debug("LSP save", "err", err)
-				}
+			} else if oldPath == request.path {
+				d.notifyLSPSave()
 			}
 			d.startExternalWatch()
 			if request.after != nil {
@@ -857,7 +886,8 @@ func (d *editorDocument) snapshot() document.Snapshot {
 }
 
 func (d *editorDocument) scheduleCompletion() {
-	if d.window.completer == nil || !d.window.options.Config.AI.Enabled || !d.window.options.Config.AI.Consented || len(d.multiCursors) > 1 {
+	if d.window.completer == nil || !d.window.options.Config.AI.Enabled || !d.window.options.Config.AI.Consented ||
+		len(d.multiCursors) > 1 || d.privateCopy {
 		return
 	}
 	if d.completionTimer != nil {
@@ -890,6 +920,11 @@ func (d *editorDocument) requestCompletion(manual bool) {
 	}
 	if d.window.completer == nil {
 		skip("no AI autocomplete models are configured")
+		return
+	}
+	if d.privateCopy {
+		// The model would receive the opened secrets as context.
+		skip("AI suggestions are off for secrets that tuck opened")
 		return
 	}
 	if d.loading {
@@ -1076,92 +1111,187 @@ func completionWord(text string) string {
 	return text
 }
 
+// startLSP connects the document to its language's server and, in a tuck
+// repository, to tuck's. A private copy connects only to the tuck session
+// that opened it.
 func (d *editorDocument) startLSP() {
-	if d.path == "" || d.lspClient != nil || d.buffer.CharCount() > largeFileSize {
+	if d.path == "" || d.buffer.CharCount() > largeFileSize {
+		return
+	}
+	if len(d.lsp) > 0 {
+		// Links made before the text loaded, as for a private copy, open now.
+		for _, link := range d.lsp {
+			d.openLSPDocument(link)
+		}
+		return
+	}
+	if d.privateCopy {
+		if owner := d.lspOwner; owner != nil && d.window.lspSessions[owner.key] == owner {
+			d.linkLSP(owner, tuckLanguage(d.path))
+		}
 		return
 	}
 	language := languageForPath(d.path)
-	command, args, ok := lsp.CommandFor(language, d.window.options.Config.LSP)
-	if !ok {
-		return
-	}
-	root := filepath.Dir(d.path)
-	if d.window.projectRoot != "" {
-		if relative, err := filepath.Rel(d.window.projectRoot, d.path); err == nil &&
-			relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			root = d.window.projectRoot
+	if command, args, ok := lsp.CommandFor(language, d.window.options.Config.LSP); ok {
+		root := filepath.Dir(d.path)
+		if d.window.projectRoot != "" {
+			if relative, err := filepath.Rel(d.window.projectRoot, d.path); err == nil &&
+				relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+				root = d.window.projectRoot
+			}
 		}
+		d.linkLSP(d.window.lspSessionFor(root, language, command, args), language)
 	}
-	key := strings.Join(append([]string{root, language, command}, args...), "\x00")
-	session := d.window.lspSessions[key]
-	if session == nil {
-		ctx, cancel := context.WithCancel(d.window.ctx)
-		session = &lspSession{
-			key: key, client: lsp.New(lsp.Config{
-				Command: command, Args: args, Root: root, ClientVersion: d.window.options.Version,
-				Handler: lsp.Handler{Diagnostics: d.window.setDiagnostics},
-			}),
-			cancel: cancel, docs: make(map[*editorDocument]bool),
-		}
-		d.window.lspSessions[key] = session
-		go func() {
-			err := session.client.Start(ctx)
-			dispatch.Main(func() {
-				current := d.window.lspSessions[key]
-				if current != session {
-					return
-				}
-				if err != nil {
-					slog.Debug("start LSP", "language", language, "err", err)
-					for doc := range session.docs {
-						doc.lspClient = nil
-						doc.lspSession = ""
-						doc.lspOpening = false
-					}
-					delete(d.window.lspSessions, key)
-					return
-				}
-				session.ready = true
-				for doc := range session.docs {
-					doc.openLSPDocument()
-				}
-			})
-		}()
-	}
-	session.docs[d] = true
-	d.lspClient = session.client
-	d.lspSession = key
-	d.lspURI, d.lspLang = lsp.FileURI(d.path), language
-	if session.ready {
-		d.openLSPDocument()
+	if server, ok := tuckServerFor(d.path); ok {
+		d.linkLSP(d.window.lspSessionFor(server.root, tuckSessionLanguage, server.command, tuckArgs), server.language)
 	}
 }
 
-func (d *editorDocument) openLSPDocument() {
-	if d.closed || d.lspClient == nil || d.lspReady || d.lspOpening {
+// lspSessionFor returns the running session for a project root, language
+// and command, or starts one.
+func (w *window) lspSessionFor(root, language, command string, args []string) *lspSession {
+	key := strings.Join(append([]string{root, language, command}, args...), "\x00")
+	if session := w.lspSessions[key]; session != nil {
+		return session
+	}
+	// The server's lifetime is not tied to the window's context: cancelling
+	// would kill it before it can clean up, and tuck removes its private
+	// copies only when it exits by itself. Close stops it instead.
+	ctx, cancel := context.WithCancel(context.Background())
+	session := &lspSession{key: key, cancel: cancel, docs: make(map[*editorDocument]bool), tuck: language == tuckSessionLanguage}
+	session.client = lsp.New(lsp.Config{
+		Command: command, Args: args, Root: root, ClientVersion: w.options.Version, Handler: w.lspHandler(session),
+	})
+	w.lspSessions[key] = session
+	go func() {
+		err := session.client.Start(ctx)
+		dispatch.Main(func() {
+			if w.lspSessions[key] != session {
+				return
+			}
+			if err != nil {
+				slog.Debug("start LSP", "language", language, "err", err)
+				delete(w.lspSessions, key)
+				for doc := range session.docs {
+					doc.dropLSPLink(session)
+				}
+				cancel()
+				return
+			}
+			session.ready = true
+			for doc := range session.docs {
+				if link := doc.lspLinkFor(session); link != nil {
+					doc.openLSPDocument(link)
+				}
+			}
+		})
+	}()
+	return session
+}
+
+// linkLSP connects the document to a session and opens it there once both
+// the server and the text are ready.
+func (d *editorDocument) linkLSP(session *lspSession, language string) *lspLink {
+	if link := d.lspLinkFor(session); link != nil {
+		return link
+	}
+	link := &lspLink{session: session, uri: lsp.FileURI(d.path), language: language}
+	d.lsp = append(d.lsp, link)
+	session.docs[d] = true
+	d.openLSPDocument(link)
+	return link
+}
+
+func (d *editorDocument) lspLinkFor(session *lspSession) *lspLink {
+	for _, link := range d.lsp {
+		if link.session == session {
+			return link
+		}
+	}
+	return nil
+}
+
+// dropLSPLink forgets a session whose server could not start.
+func (d *editorDocument) dropLSPLink(session *lspSession) {
+	for i, link := range d.lsp {
+		if link.session == session {
+			d.lsp = append(d.lsp[:i], d.lsp[i+1:]...)
+			d.refreshDiagnostics()
+			return
+		}
+	}
+}
+
+func (d *editorDocument) lspReady() bool {
+	for _, link := range d.lsp {
+		if link.ready {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyLSPChange sends one edit to every server the document is open in.
+func (d *editorDocument) notifyLSPChange(change lsp.Change) {
+	for _, link := range d.lsp {
+		if !link.ready {
+			continue
+		}
+		link.version++
+		if err := link.session.client.Change(link.uri, link.version, []lsp.Change{change}); err != nil {
+			slog.Debug("LSP change", "language", link.language, "err", err)
+		}
+	}
+}
+
+func (d *editorDocument) notifyLSPSave() {
+	for _, link := range d.lsp {
+		if !link.ready {
+			continue
+		}
+		if err := link.session.client.Save(link.uri); err != nil {
+			slog.Debug("LSP save", "language", link.language, "err", err)
+		}
+	}
+}
+
+func (d *editorDocument) openLSPDocument(link *lspLink) {
+	if d.closed || d.loading || link.ready || link.opening || !link.session.ready || d.lspLinkFor(link.session) != link {
 		return
 	}
-	d.lspOpening = true
-	client, sessionKey, revision := d.lspClient, d.lspSession, d.revision
+	link.opening = true
+	revision := d.revision
 	d.textSnapshotAsync(func() bool {
-		return !d.closed && d.lspClient == client && d.lspSession == sessionKey
+		return !d.closed && d.lspLinkFor(link.session) == link
 	}, func(text string) {
-		d.lspOpening = false
+		link.opening = false
 		if d.revision != revision {
-			d.openLSPDocument()
+			d.openLSPDocument(link)
 			return
 		}
-		if err := client.Open(d.lspURI, d.lspLang, 1, text); err != nil {
-			slog.Debug("open LSP document", "language", d.lspLang, "err", err)
+		if err := link.session.client.Open(link.uri, link.language, 1, text); err != nil {
+			slog.Debug("open LSP document", "language", link.language, "err", err)
 			return
 		}
-		d.lspVer = 1
-		d.lspReady = true
+		link.version = 1
+		link.ready = true
 	})
 }
 
+// primaryLSPLink is the link to the document's own language server, which
+// answers completion; tuck's never does.
+func (d *editorDocument) primaryLSPLink() *lspLink {
+	for _, link := range d.lsp {
+		if link.ready && !link.session.tuck {
+			return link
+		}
+	}
+	return nil
+}
+
 func (d *editorDocument) requestLSPCompletion() {
-	if !d.lspReady {
+	link := d.primaryLSPLink()
+	if link == nil {
 		d.window.toast("No language server is available for this file")
 		return
 	}
@@ -1174,7 +1304,7 @@ func (d *editorDocument) requestLSPCompletion() {
 	gen := d.completionGen
 	ctx, cancel := context.WithTimeout(d.window.ctx, 2*time.Second)
 	d.completionCancel = cancel
-	client, uri := d.lspClient, d.lspURI
+	client, uri := link.session.client, link.uri
 	go func() {
 		defer cancel()
 		items, err := client.Completions(ctx, uri, position)
@@ -1287,46 +1417,58 @@ func (d *editorDocument) offsetForLSPPosition(position lsp.Position) (int, bool)
 	return 0, false
 }
 
-func (w *window) setDiagnostics(uri string, diagnostics []lsp.Diagnostic) {
-	dispatch.Main(func() {
-		for _, doc := range w.documents {
-			if uri == doc.lspURI && !doc.closed {
-				doc.diagnostics = len(diagnostics)
-				if w.active() == doc {
-					w.updateTitle(doc)
-				}
-			}
+// setDiagnostics stores one server's diagnostics for a document; each
+// server's set replaces only its own.
+func (w *window) setDiagnostics(session *lspSession, uri string, diagnostics []lsp.Diagnostic) {
+	for doc := range session.docs {
+		if doc.closed {
+			continue
 		}
-	})
+		if link := doc.lspLinkFor(session); link != nil && link.uri == uri {
+			link.diagnostics = diagnostics
+			doc.refreshDiagnostics()
+		}
+	}
+}
+
+func (d *editorDocument) diagnosticCount() int {
+	count := 0
+	for _, link := range d.lsp {
+		count += len(link.diagnostics)
+	}
+	return count
 }
 
 func (d *editorDocument) stopLSP() {
-	if d.lspClient == nil {
+	if len(d.lsp) == 0 {
 		return
 	}
-	if d.lspReady {
-		if err := d.lspClient.CloseDocument(d.lspURI); err != nil {
-			slog.Debug("close LSP document", "err", err)
+	for _, link := range d.lsp {
+		if link.ready {
+			if err := link.session.client.CloseDocument(link.uri); err != nil {
+				slog.Debug("close LSP document", "language", link.language, "err", err)
+			}
 		}
+		d.window.releaseLSPSession(link.session, d)
 	}
-	session := d.window.lspSessions[d.lspSession]
-	if session != nil {
-		delete(session.docs, d)
-		if len(session.docs) == 0 {
-			// Close asks the server to exit and reaps the process; cancel is
-			// the hard stop if it does not.
-			session.client.Close()
-			session.cancel()
-			delete(d.window.lspSessions, session.key)
-		}
+	d.lsp = nil
+	d.refreshDiagnostics()
+}
+
+// releaseLSPSession stops a session's server once its last document is gone.
+// Close lets the server exit by itself, which tuck needs to remove its
+// private copies; cancel only releases the context afterwards.
+func (w *window) releaseLSPSession(session *lspSession, doc *editorDocument) {
+	delete(session.docs, doc)
+	if len(session.docs) > 0 || w.lspSessions[session.key] != session {
+		return
 	}
-	d.lspClient = nil
-	d.lspURI = ""
-	d.lspSession = ""
-	d.lspReady = false
-	d.lspOpening = false
-	d.lspVer = 0
-	d.diagnostics = 0
+	delete(w.lspSessions, session.key)
+	session.client.Close()
+	go func() {
+		<-session.client.Stopped()
+		session.cancel()
+	}()
 }
 
 func (d *editorDocument) startExternalWatch() {
@@ -1406,6 +1548,7 @@ func (d *editorDocument) close() {
 		d.previewTimer.Stop()
 	}
 	d.stopLSP()
+	d.destroyLSPPopovers()
 	d.closeBranding()
 	if d.ghost != nil {
 		d.ghost.close()

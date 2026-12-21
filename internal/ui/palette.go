@@ -109,6 +109,8 @@ func (w *window) commandPaletteItems() []paletteItem {
 				doc.requestLSPCompletion()
 			}
 		}},
+		{id: "show-hover", title: "Code: Show Hover", shortcut: hoverShortcut, run: w.showHover},
+		{id: "code-actions", title: "Code: Quick Fix…", shortcut: codeActionShortcut, run: w.showCodeActions},
 		{id: "preferences", title: "Preferences: Open Settings", shortcut: "Ctrl+,", run: w.openPreferences},
 	}
 }

@@ -91,22 +91,21 @@ func TestEditorRuntimeSmoke(t *testing.T) {
 	if !w.keyPressed(gdk.KEY_k, 0, gdk.ControlMask) || !w.keyPressed(gdk.KEY_s, 0, gdk.ControlMask) {
 		t.Fatal("Ctrl+K Ctrl+S shortcut chord was not handled")
 	}
+	if !w.keyPressed(gdk.KEY_k, 0, gdk.ControlMask) || !w.keyPressed(gdk.KEY_i, 0, gdk.ControlMask) {
+		t.Fatal("Ctrl+K Ctrl+I hover chord was not handled")
+	}
+	if !doc.keyPressed(gdk.KEY_period, 0, gdk.ControlMask) {
+		t.Fatal("the editor left Ctrl+. to the emoji chooser instead of opening code actions")
+	}
 	if !w.keyPressed(gdk.KEY_k, 0, gdk.ControlMask) {
 		t.Fatal("Ctrl+K shortcut prefix was not handled")
 	}
 	waitForUI(t, func() bool { return !w.pendingCtrlK })
 
 	doc.path = filepath.Join(root, "issues.go")
-	doc.lspURI = lsp.FileURI(doc.path)
-	w.setDiagnostics(doc.lspURI, []lsp.Diagnostic{{Message: "one"}, {Message: "two"}})
-	waitForUI(t, func() bool { return strings.Contains(w.title.Subtitle(), "2 diagnostics") })
-	doc.buffer.PlaceCursor(doc.buffer.EndIter())
-	if !strings.Contains(w.title.Subtitle(), "2 diagnostics") {
-		t.Fatal("cursor update discarded the diagnostics count")
-	}
-	w.setDiagnostics(doc.lspURI, nil)
-	waitForUI(t, func() bool { return w.title.Subtitle() == doc.path })
-	doc.path, doc.lspURI = "", ""
+	checkMergedDiagnostics(t, w, doc)
+	checkWorkspaceEdits(t, w, doc)
+	doc.path = ""
 	doc.updatePresentation()
 
 	w.openPreferences()
@@ -420,6 +419,93 @@ func TestEditorRuntimeSmoke(t *testing.T) {
 	}
 }
 
+// checkMergedDiagnostics publishes diagnostics from two servers for one
+// document, as a language server and tuck do, and checks that each server's
+// set replaces only its own.
+func checkMergedDiagnostics(t *testing.T, w *window, doc *editorDocument) {
+	t.Helper()
+	setBufferText(doc, "password: hunter2\nname: app\n")
+	uri := lsp.FileURI(doc.path)
+	language := &lspSession{key: "language", docs: map[*editorDocument]bool{doc: true}}
+	tuck := &lspSession{key: "tuck", docs: map[*editorDocument]bool{doc: true}, tuck: true}
+	doc.lsp = []*lspLink{{session: language, uri: uri}, {session: tuck, uri: uri}}
+	defer func() { doc.lsp = nil }()
+	w.setDiagnostics(language, uri, []lsp.Diagnostic{{Message: "one"}, {Message: "two", Severity: 3}})
+	secret := lsp.Diagnostic{Message: "Plaintext secret: password", Source: "tuck", Severity: lsp.SeverityWarning,
+		Range: lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 17}}}
+	w.setDiagnostics(tuck, uri, []lsp.Diagnostic{secret})
+	if !strings.Contains(w.title.Subtitle(), "3 diagnostics") {
+		t.Fatalf("subtitle = %q, want both servers' diagnostics", w.title.Subtitle())
+	}
+	doc.buffer.PlaceCursor(doc.buffer.EndIter())
+	if !strings.Contains(w.title.Subtitle(), "3 diagnostics") {
+		t.Fatal("cursor update discarded the diagnostics count")
+	}
+	warning := doc.diagnosticTags[diagnosticWarningTag]
+	if !doc.buffer.IterAtOffset(10).HasTag(warning) || doc.buffer.IterAtOffset(20).HasTag(warning) {
+		t.Fatal("the warning underline does not cover exactly the diagnostic's line")
+	}
+	if texts := doc.lineDiagnostics(0, 0); len(texts) != 3 || diagnosticText(texts[2]) != "Plaintext secret: password (tuck)" {
+		t.Fatalf("line diagnostics = %+v", texts)
+	}
+	w.setDiagnostics(tuck, uri, nil)
+	if !strings.Contains(w.title.Subtitle(), "2 diagnostics") || doc.buffer.IterAtOffset(10).HasTag(warning) {
+		t.Fatalf("clearing tuck's diagnostics left subtitle %q or its underline", w.title.Subtitle())
+	}
+	w.setDiagnostics(language, uri, nil)
+	if w.title.Subtitle() != doc.path {
+		t.Fatalf("subtitle = %q after every server cleared its diagnostics", w.title.Subtitle())
+	}
+}
+
+// checkWorkspaceEdits applies a server's edits as tuck's Seal sends them,
+// at UTF-16 positions, and checks the edits e must refuse.
+func checkWorkspaceEdits(t *testing.T, w *window, doc *editorDocument) {
+	t.Helper()
+	setBufferText(doc, "a: 😀x\npassword: hunter2\n")
+	doc.buffer.SetModified(false)
+	uri := lsp.FileURI(doc.path)
+	session := &lspSession{key: "tuck", docs: map[*editorDocument]bool{doc: true}, tuck: true}
+	doc.lsp = []*lspLink{{session: session, uri: uri, version: 3}}
+	defer func() { doc.lsp = nil }()
+	version := func(v int) *int { return &v }
+	edit := func(v *int, edits ...lsp.TextEdit) lsp.WorkspaceEdit {
+		return lsp.WorkspaceEdit{Documents: []lsp.DocumentEdit{{URI: uri, Version: v, Edits: edits}}}
+	}
+	at := func(line, from, to int, text string) lsp.TextEdit {
+		return lsp.TextEdit{Range: lsp.Range{Start: lsp.Position{Line: line, Character: from}, End: lsp.Position{Line: line, Character: to}}, NewText: text}
+	}
+	refusals := []struct {
+		name string
+		edit lsp.WorkspaceEdit
+	}{
+		{"older version", edit(version(2), at(1, 10, 17, "tuck1.1.TOKEN"))},
+		{"other document", lsp.WorkspaceEdit{Documents: []lsp.DocumentEdit{{URI: "file:///elsewhere.yml"}}}},
+		{"overlapping edits", edit(nil, at(1, 0, 5, "x"), at(1, 3, 8, "y"))},
+		{"file operation", lsp.WorkspaceEdit{Unsupported: "e does not create files from a language server"}},
+	}
+	for _, refusal := range refusals {
+		if applied, reason := w.applyWorkspaceEdit(session, refusal.edit); applied || reason == "" {
+			t.Errorf("%s: applied = %v, reason %q", refusal.name, applied, reason)
+		}
+	}
+	if got := bufferText(doc.buffer); got != "a: 😀x\npassword: hunter2\n" {
+		t.Fatalf("a refused edit changed the text to %q", got)
+	}
+	// 😀 is two UTF-16 units, so character 5 is after it, before x.
+	applied, reason := w.applyWorkspaceEdit(session, edit(version(3), at(1, 10, 17, "tuck1.1.TOKEN"), at(0, 5, 6, "y"), at(5, 99, 99, "end")))
+	if !applied {
+		t.Fatalf("edit refused: %s", reason)
+	}
+	if got := bufferText(doc.buffer); got != "a: 😀y\npassword: tuck1.1.TOKEN\nend" {
+		t.Fatalf("edited text = %q", got)
+	}
+	doc.buffer.Undo()
+	if got := bufferText(doc.buffer); got != "a: 😀x\npassword: hunter2\n" {
+		t.Fatalf("one undo left %q; the edit was not one undo step", got)
+	}
+}
+
 func assertWindowActions(t *testing.T, w *window) {
 	t.Helper()
 	for _, name := range []string{
@@ -427,7 +513,7 @@ func assertWindowActions(t *testing.T, w *window) {
 		"markdown-preview", "ai-transform", "undo", "redo", "toggle-sidebar", "show-sidebar", "close-tab",
 		"complete", "lsp-complete", "select-next", "select-all-occurrences", "next-tab", "previous-tab",
 		"find-next", "find-previous", "preferences", "shortcuts", "about",
-		"find-in-folder", "next-search-result", "previous-search-result",
+		"find-in-folder", "next-search-result", "previous-search-result", "show-hover", "code-actions",
 	} {
 		if action := w.win.LookupAction(name); action == nil {
 			t.Errorf("window action %q is missing", name)

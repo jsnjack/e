@@ -21,6 +21,9 @@ const (
 	File Kind = "file"
 	// Workspace is project discovery and indexing work.
 	Workspace Kind = "workspace"
+	// Language is work a language server does for the person, such as a
+	// code action.
+	Language Kind = "language"
 )
 
 // Phase identifies an operation's lifecycle state.

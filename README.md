@@ -14,7 +14,11 @@ while adding inline AI and language-server completion.
 - Review-before-apply AI transformations for selected text.
 - Offline completion through a local OpenAI-compatible endpoint such as
   Lemonade serving Gemma.
-- LSP completion and diagnostics when a matching language server is installed.
+- LSP completion, hover, code actions and underlined diagnostics when a
+  matching language server is installed. A file can use two servers at once,
+  such as its language's own and tuck's.
+- [tuck](https://github.com/jsnjack/tuck) support in repositories that keep
+  secrets sealed with it.
 - Spell checking through libspelling and VS Code-style multiple cursors.
 - A collapsible, lazily scanned file tree. Without an open folder, `Ctrl+B`
   uses the active file's Git root or folder.
@@ -80,6 +84,8 @@ Common shortcuts:
 | `Ctrl+Right` | Accept the next part of a suggestion |
 | `Alt+\` | Request an AI suggestion |
 | `Ctrl+Space` | Request an LSP suggestion |
+| `Ctrl+K Ctrl+I` | Show hover and diagnostics at the caret |
+| `Ctrl+.` | Show code actions for the caret's line |
 | `Ctrl+D` | Add the next matching occurrence |
 | `Ctrl+Shift+L` | Select all matching occurrences |
 | `Ctrl+Shift+Up/Down` or `Shift+Alt+Up/Down` | Add a cursor above or below |
@@ -95,6 +101,27 @@ Common shortcuts:
 | `F3` / `Shift+F3` | Find next / previous |
 | `Ctrl+F2` / `Alt+Enter` | Select all occurrences |
 | `Ctrl+K Ctrl+S` | Show shortcut help |
+
+## tuck
+
+In a repository with a `.tuck/keyring.yaml`, E runs `tuck lsp` for YAML,
+JSON, TOML and `.env` files when `tuck` is on `PATH`, next to the file's own
+language server. Plaintext secrets get a wavy underline as you type.
+`Ctrl+K Ctrl+I` on a token shows its key version, and `Ctrl+.` offers Seal
+value, Not a secret, Reveal value and Edit secrets in this file. A revealed
+value appears in a popover at the caret, which forgets it when it closes.
+
+Edit secrets in this file opens a private copy of the plaintext values in a
+tab marked with a key icon. Saving the copy seals your changes into the file,
+and closing the tab removes the copy. E never writes a private copy to the
+session, never lists it in recent files, and never sends its text to an AI
+model. Closing E or switching folders with unsaved changes in a copy asks
+whether to save them.
+
+`make test-ui` includes an end-to-end test against a real `tuck lsp`. It uses
+the tuck binary named by `E_TEST_TUCK`, or `tuck` on `PATH`, and skips without
+either. The test makes a throwaway identity and repository in temporary
+folders.
 
 ## Large files
 

@@ -15,6 +15,10 @@ import (
 
 func (w *window) showAITransform() {
 	doc := w.active()
+	if doc != nil && doc.privateCopy {
+		w.toast("AI is off for secrets that tuck opened")
+		return
+	}
 	if doc == nil || w.completer == nil {
 		w.toast("Configure an AI model first")
 		return
