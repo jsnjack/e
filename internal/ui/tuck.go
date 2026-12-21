@@ -28,6 +28,10 @@ const (
 
 var tuckArgs = []string{"lsp"}
 
+// tuckInitializationOptions ask tuck for a Markdown hover whose Reveal value
+// and Edit secrets in this file are links, which the caret popover runs.
+var tuckInitializationOptions = map[string]bool{"commandLinks": true}
+
 // tuckLanguage returns the LSP language id of a file that tuck checks, or ""
 // for other files. It follows tuck's own rule for file names.
 func tuckLanguage(path string) string {

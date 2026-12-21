@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,7 +137,9 @@ type Config struct {
 	Root string
 	// ClientVersion is e's version, sent in clientInfo.
 	ClientVersion string
-	Handler       Handler
+	// InitializationOptions are sent as they are when not nil.
+	InitializationOptions any
+	Handler               Handler
 }
 
 // clientName is how e introduces itself in clientInfo.
@@ -148,6 +151,7 @@ type Client struct {
 	args          []string
 	rootURI       string
 	clientVersion string
+	options       any
 	handler       Handler
 
 	// stateMu orders Start against Close so a closed client never launches.
@@ -177,6 +181,7 @@ type Client struct {
 	hoverProvider      atomic.Bool
 	codeActionProvider atomic.Bool
 	resolveProvider    atomic.Bool
+	commandNames       atomic.Pointer[[]string]
 	// commands counts the commands and resolves e is waiting for.
 	commands atomic.Int32
 }
@@ -190,7 +195,7 @@ type outbound struct {
 func New(config Config) *Client {
 	return &Client{
 		command: config.Command, args: append([]string(nil), config.Args...), rootURI: FileURI(config.Root),
-		clientVersion: config.ClientVersion, handler: config.Handler,
+		clientVersion: config.ClientVersion, options: config.InitializationOptions, handler: config.Handler,
 		pending: make(map[int64]chan response),
 		done:    make(chan struct{}), queueSignal: make(chan struct{}, 1),
 		exited: make(chan struct{}), stopped: make(chan struct{}),
@@ -241,7 +246,7 @@ func (c *Client) initializeParams() map[string]any {
 	if c.handler.ShowDocument != nil {
 		window["showDocument"] = map[string]any{"support": true}
 	}
-	return map[string]any{
+	params := map[string]any{
 		"processId": osProcessID(), "rootUri": c.rootURI, "clientInfo": info,
 		"capabilities": map[string]any{
 			"general": map[string]any{"positionEncodings": []string{"utf-16"}},
@@ -262,6 +267,10 @@ func (c *Client) initializeParams() map[string]any {
 			"window":    window,
 		},
 	}
+	if c.options != nil {
+		params["initializationOptions"] = c.options
+	}
+	return params
 }
 
 // codeActionKinds are the kinds e lists in its menu; servers leave out
@@ -274,8 +283,11 @@ var codeActionKinds = []string{"", "quickfix", "refactor", "refactor.extract", "
 func (c *Client) readServerCapabilities(raw json.RawMessage) {
 	var result struct {
 		Capabilities struct {
-			HoverProvider      json.RawMessage `json:"hoverProvider"`
-			CodeActionProvider json.RawMessage `json:"codeActionProvider"`
+			HoverProvider          json.RawMessage `json:"hoverProvider"`
+			CodeActionProvider     json.RawMessage `json:"codeActionProvider"`
+			ExecuteCommandProvider struct {
+				Commands []string `json:"commands"`
+			} `json:"executeCommandProvider"`
 		} `json:"capabilities"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -285,6 +297,8 @@ func (c *Client) readServerCapabilities(raw json.RawMessage) {
 	provided := func(raw json.RawMessage) bool {
 		return len(raw) > 0 && string(raw) != "false" && string(raw) != "null"
 	}
+	commands := result.Capabilities.ExecuteCommandProvider.Commands
+	c.commandNames.Store(&commands)
 	c.hoverProvider.Store(provided(result.Capabilities.HoverProvider))
 	c.codeActionProvider.Store(provided(result.Capabilities.CodeActionProvider))
 	var options struct {
@@ -300,6 +314,13 @@ func (c *Client) HasHover() bool { return c.hoverProvider.Load() }
 
 // HasCodeActions reports whether the server answers code-action requests.
 func (c *Client) HasCodeActions() bool { return c.codeActionProvider.Load() }
+
+// RunsCommand reports whether the server listed name among the commands it
+// executes.
+func (c *Client) RunsCommand(name string) bool {
+	commands := c.commandNames.Load()
+	return commands != nil && slices.Contains(*commands, name)
+}
 
 func (c *Client) launch(ctx context.Context) (io.Reader, io.Reader, error) {
 	c.stateMu.Lock()

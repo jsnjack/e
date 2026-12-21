@@ -107,9 +107,10 @@ Common shortcuts:
 In a repository with a `.tuck/keyring.yaml`, E runs `tuck lsp` for YAML,
 JSON, TOML and `.env` files when `tuck` is on `PATH`, next to the file's own
 language server. Plaintext secrets get a wavy underline as you type.
-`Ctrl+K Ctrl+I` on a token shows its key version, and `Ctrl+.` offers Seal
-value, Not a secret, Reveal value and Edit secrets in this file. A revealed
-value appears in a popover at the caret, which forgets it when it closes.
+`Ctrl+K Ctrl+I` on a token shows its key version with Reveal value and Edit
+secrets in this file as links, and `Ctrl+.` offers Seal value, Not a secret,
+Reveal value and Edit secrets in this file. A revealed value appears in a
+popover at the caret, which forgets it when it closes.
 
 Edit secrets in this file opens a private copy of the plaintext values in a
 tab marked with a key icon. Saving the copy seals your changes into the file,
@@ -120,8 +121,8 @@ whether to save them.
 
 `make test-ui` includes an end-to-end test against a real `tuck lsp`. It uses
 the tuck binary named by `E_TEST_TUCK`, or `tuck` on `PATH`, and skips without
-either. The test makes a throwaway identity and repository in temporary
-folders.
+either; it needs tuck 0.45.1 or later. The test makes a throwaway identity and
+repository in temporary folders.
 
 ## Large files
 

@@ -17,8 +17,10 @@ func TestInitializeParams(t *testing.T) {
 	tests := []struct {
 		name         string
 		handler      Handler
+		options      any
 		applyEdit    bool
 		showDocument bool
+		wantOptions  string
 	}{
 		{name: "without handler"},
 		{
@@ -27,19 +29,23 @@ func TestInitializeParams(t *testing.T) {
 				ApplyEdit:    func(WorkspaceEdit, func(bool, string)) {},
 				ShowDocument: func(string, bool, func(bool)) {},
 			},
-			applyEdit: true, showDocument: true,
+			options:   map[string]bool{"commandLinks": true},
+			applyEdit: true, showDocument: true, wantOptions: `{"commandLinks":true}`,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			client := New(Config{Command: "fake", Root: ".", ClientVersion: "1.2.3", Handler: test.handler})
+			client := New(Config{
+				Command: "fake", Root: ".", ClientVersion: "1.2.3", Handler: test.handler, InitializationOptions: test.options,
+			})
 			body, err := json.Marshal(client.initializeParams())
 			if err != nil {
 				t.Fatal(err)
 			}
 			var params struct {
-				ClientInfo   struct{ Name, Version string } `json:"clientInfo"`
-				Capabilities struct {
+				ClientInfo            struct{ Name, Version string } `json:"clientInfo"`
+				InitializationOptions json.RawMessage                `json:"initializationOptions"`
+				Capabilities          struct {
 					TextDocument struct {
 						Hover      struct{ ContentFormat []string } `json:"hover"`
 						CodeAction struct {
@@ -63,6 +69,9 @@ func TestInitializeParams(t *testing.T) {
 			if params.ClientInfo.Name != "e" || params.ClientInfo.Version != "1.2.3" {
 				t.Errorf("clientInfo = %+v", params.ClientInfo)
 			}
+			if options := string(params.InitializationOptions); options != test.wantOptions {
+				t.Errorf("initializationOptions = %s, want %s", options, test.wantOptions)
+			}
 			caps := params.Capabilities
 			if !reflect.DeepEqual(caps.TextDocument.Hover.ContentFormat, []string{"plaintext"}) {
 				t.Errorf("hover content format = %v", caps.TextDocument.Hover.ContentFormat)
@@ -84,13 +93,17 @@ func TestDecodeHover(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  string
-		want string
+		want HoverText
 	}{
-		{"null", `null`, ""},
-		{"markup content", `{"contents":{"kind":"plaintext","value":"key version 2"}}`, "key version 2"},
-		{"marked string", `{"contents":"plain"}`, "plain"},
-		{"language string", `{"contents":{"language":"go","value":"func F()"}}`, "func F()"},
-		{"list", `{"contents":["one",{"language":"go","value":"two"},""]}`, "one\n\ntwo"},
+		{"null", `null`, HoverText{}},
+		{"plain text", `{"contents":{"kind":"plaintext","value":"key version 2"}}`, HoverText{Text: "key version 2"}},
+		{
+			"markdown", `{"contents":{"kind":"markdown","value":"key version 2\n\n[Reveal value](command:tuck.reveal?%5B1%5D)"}}`,
+			HoverText{Text: "key version 2\n\n[Reveal value](command:tuck.reveal?%5B1%5D)", Markdown: true},
+		},
+		{"marked string", `{"contents":"plain"}`, HoverText{Text: "plain"}},
+		{"language string", `{"contents":{"language":"go","value":"func F()"}}`, HoverText{Text: "func F()"}},
+		{"list", `{"contents":["one",{"language":"go","value":"two"},""]}`, HoverText{Text: "one\n\ntwo"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -99,7 +112,7 @@ func TestDecodeHover(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got != test.want {
-				t.Fatalf("hover = %q, want %q", got, test.want)
+				t.Fatalf("hover = %+v, want %+v", got, test.want)
 			}
 		})
 	}
@@ -222,6 +235,7 @@ func runActionsServer() {
 		case "initialize":
 			sendFake(map[string]any{"jsonrpc": "2.0", "id": message.ID, "result": map[string]any{"capabilities": map[string]any{
 				"hoverProvider": true, "codeActionProvider": map[string]any{"resolveProvider": true},
+				"executeCommandProvider": map[string]any{"commands": []string{"tuck.reveal", "tuck.edit"}},
 			}}})
 		case "textDocument/hover":
 			sendFake(map[string]any{"jsonrpc": "2.0", "id": message.ID, "result": map[string]any{
@@ -337,11 +351,14 @@ func TestActionsRoundTrip(t *testing.T) {
 	if !client.HasHover() || !client.HasCodeActions() {
 		t.Fatal("the server's hover and code-action providers were not recorded")
 	}
+	if !client.RunsCommand("tuck.edit") || client.RunsCommand("tuck.seal") {
+		t.Fatal("the server's commands were not recorded")
+	}
 
 	t.Run("hover", func(t *testing.T) {
-		text, err := client.Hover(ctx, "file:///a.yml", Position{Line: 1})
-		if err != nil || text != "key version 1" {
-			t.Fatalf("hover = %q, %v", text, err)
+		hover, err := client.Hover(ctx, "file:///a.yml", Position{Line: 1})
+		if err != nil || hover != (HoverText{Text: "key version 1"}) {
+			t.Fatalf("hover = %+v, %v", hover, err)
 		}
 	})
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/diamondburned/gotk4-adwaita/pkg/adw"
+	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
 	"github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
@@ -204,6 +205,22 @@ func TestTuckRuntime(t *testing.T) {
 		doc.showHover()
 		if text := waitForPopover(t, doc); !strings.Contains(text, "key version 1") {
 			t.Fatalf("hover = %q", text)
+		}
+		// e asks tuck for links in the hover; the label's markup holds them.
+		markup := doc.caretLabel.Label()
+		if !strings.Contains(markup, `<a href="e-link:0">Reveal value</a>`) || !strings.Contains(markup, ">Edit secrets in this file</a>") {
+			t.Fatalf("hover markup = %q; tuck 0.45.1 or later puts links in it", markup)
+		}
+	})
+
+	step("the hover's Reveal value link shows the value", func() {
+		// The hover from the last step is still open at the token.
+		coreglib.BaseObject(doc.caretLabel).Emit("activate-link", "e-link:0")
+		waitWithin(t, 15*time.Second, "the revealed value at the caret", func() bool {
+			return doc.caretPopover.IsVisible() && strings.Contains(doc.caretLabel.Text(), tuckTestValue)
+		})
+		if strings.Contains(doc.caretLabel.Label(), "<a ") || doc.caretLinks != nil {
+			t.Fatal("the revealed value still carries the hover's links")
 		}
 		doc.closeCaretPopover()
 	})

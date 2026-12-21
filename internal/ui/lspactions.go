@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -268,11 +269,11 @@ func (d *editorDocument) showHover() {
 	position := d.lspPosition(iter)
 	var parts []string
 	for _, diagnostic := range d.lineDiagnostics(iter.Line(), iter.Line()) {
-		parts = append(parts, diagnosticText(diagnostic))
+		parts = append(parts, glib.MarkupEscapeText(diagnosticText(diagnostic)))
 	}
 	links := d.readyLSPLinks((*lsp.Client).HasHover)
 	current := d.lspRequest()
-	answers := make([]string, len(links))
+	answers := make([]lsp.HoverText, len(links))
 	ctx, cancel := context.WithTimeout(d.window.ctx, hoverTimeout)
 	var wg sync.WaitGroup
 	for i, link := range links {
@@ -294,16 +295,29 @@ func (d *editorDocument) showHover() {
 			if !current() {
 				return
 			}
-			for _, answer := range answers {
-				if answer != "" {
-					parts = append(parts, answer)
+			var commands []lsp.Command
+			var sessions []*lspSession
+			for i, answer := range answers {
+				if answer.Text == "" {
+					continue
 				}
+				session := links[i].session
+				var markup string
+				markup, commands = hoverMarkup(answer, session.client.RunsCommand, commands)
+				for len(sessions) < len(commands) {
+					sessions = append(sessions, session)
+				}
+				parts = append(parts, markup)
 			}
 			if len(parts) == 0 {
 				d.window.toast("Nothing to show here")
 				return
 			}
-			d.showCaretPopover(strings.Join(parts, "\n\n"))
+			d.showCaretMarkup(strings.Join(parts, "\n\n"), func(index int) {
+				d.runCodeAction(codeActionItem{session: sessions[index], action: lsp.CodeAction{
+					Title: commands[index].Title, Command: &commands[index],
+				}})
+			}, len(commands))
 		})
 	}()
 }
@@ -512,6 +526,40 @@ func (d *editorDocument) caretRect() gdk.Rectangle {
 // caret moves or the text changes, and forgets the text when it closes,
 // because the text can be a revealed secret.
 func (d *editorDocument) showCaretPopover(text string) {
+	d.ensureCaretPopover()
+	d.caretLinks, d.caretLinkCount = nil, 0
+	d.caretLabel.SetText(text)
+	d.popupAtCaret()
+}
+
+// showCaretMarkup shows Pango markup below the caret, as showCaretPopover
+// shows text. A link with the href hoverLinkPrefix N runs run(N), for N
+// below count.
+func (d *editorDocument) showCaretMarkup(markup string, run func(int), count int) {
+	d.ensureCaretPopover()
+	d.caretLinks, d.caretLinkCount = run, count
+	d.caretLabel.SetMarkup(markup)
+	d.popupAtCaret()
+}
+
+// activateCaretLink runs the link that the popover's label activates. It
+// handles every link, so that GTK never opens one as a URI.
+func (d *editorDocument) activateCaretLink(uri string) bool {
+	number, ok := strings.CutPrefix(uri, hoverLinkPrefix)
+	index, err := strconv.Atoi(number)
+	if ok && err == nil && index >= 0 && index < d.caretLinkCount && d.caretLinks != nil {
+		d.caretLinks(index)
+	}
+	return true
+}
+
+func (d *editorDocument) popupAtCaret() {
+	rect := d.caretRect()
+	d.caretPopover.SetPointingTo(&rect)
+	d.caretPopover.Popup()
+}
+
+func (d *editorDocument) ensureCaretPopover() {
 	if d.caretPopover == nil {
 		label := gtk.NewLabel("")
 		label.SetWrap(true)
@@ -524,13 +572,13 @@ func (d *editorDocument) showCaretPopover(text string) {
 		popover.SetParent(d.view.Widget)
 		popover.SetPosition(gtk.PosBottom)
 		popover.SetAutohide(false)
-		popover.ConnectClosed(func() { label.SetText("") })
+		popover.ConnectClosed(func() {
+			label.SetText("")
+			d.caretLinks, d.caretLinkCount = nil, 0
+		})
+		label.ConnectActivateLink(d.activateCaretLink)
 		d.caretPopover, d.caretLabel = popover, label
 	}
-	d.caretLabel.SetText(text)
-	rect := d.caretRect()
-	d.caretPopover.SetPointingTo(&rect)
-	d.caretPopover.Popup()
 }
 
 // closeCaretPopover reports whether a popover was open.
@@ -550,6 +598,7 @@ func (d *editorDocument) destroyLSPPopovers() {
 		d.caretPopover.Popdown()
 		d.caretPopover.Unparent()
 		d.caretPopover, d.caretLabel = nil, nil
+		d.caretLinks, d.caretLinkCount = nil, 0
 	}
 }
 

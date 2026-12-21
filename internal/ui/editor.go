@@ -105,7 +105,11 @@ type editorDocument struct {
 	// caretPopover shows hover text and server messages at the caret.
 	caretPopover *gtk.Popover
 	caretLabel   *gtk.Label
-	actionMenu   *gtk.Popover
+	// caretLinks runs the popover's command links, numbered below
+	// caretLinkCount.
+	caretLinks     func(int)
+	caretLinkCount int
+	actionMenu     *gtk.Popover
 	// lspRequestGen discards hover and code-action answers that a newer
 	// request replaced.
 	lspRequestGen uint64
@@ -1159,9 +1163,13 @@ func (w *window) lspSessionFor(root, language, command string, args []string) *l
 	// copies only when it exits by itself. Close stops it instead.
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &lspSession{key: key, cancel: cancel, docs: make(map[*editorDocument]bool), tuck: language == tuckSessionLanguage}
-	session.client = lsp.New(lsp.Config{
+	config := lsp.Config{
 		Command: command, Args: args, Root: root, ClientVersion: w.options.Version, Handler: w.lspHandler(session),
-	})
+	}
+	if session.tuck {
+		config.InitializationOptions = tuckInitializationOptions
+	}
+	session.client = lsp.New(config)
 	w.lspSessions[key] = session
 	go func() {
 		err := session.client.Start(ctx)

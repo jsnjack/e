@@ -147,33 +147,46 @@ func decodeCodeAction(raw json.RawMessage, resolver bool) (CodeAction, error) {
 	return action, nil
 }
 
-// Hover asks for the hover text at position, as plain text. It returns ""
-// when the server has nothing to show there.
-func (c *Client) Hover(ctx context.Context, uri string, position Position) (string, error) {
+// HoverText is what a server shows on hover. Markdown is set when the server
+// sent Markdown, which can hold links to its commands; otherwise the text is
+// plain.
+type HoverText struct {
+	Text     string
+	Markdown bool
+}
+
+// Hover asks for the hover text at position. Its Text is "" when the server
+// has nothing to show there.
+func (c *Client) Hover(ctx context.Context, uri string, position Position) (HoverText, error) {
 	var raw json.RawMessage
 	if err := c.call(ctx, "textDocument/hover", map[string]any{
 		"textDocument": map[string]any{"uri": uri}, "position": position,
 	}, &raw); err != nil {
-		return "", err
+		return HoverText{}, err
 	}
 	return decodeHover(raw)
 }
 
-func decodeHover(raw json.RawMessage) (string, error) {
+func decodeHover(raw json.RawMessage) (HoverText, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return "", nil
+		return HoverText{}, nil
 	}
 	var wire struct {
 		Contents json.RawMessage `json:"contents"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return "", fmt.Errorf("decode hover: %w", err)
+		return HoverText{}, fmt.Errorf("decode hover: %w", err)
 	}
 	text, err := markedText(wire.Contents)
 	if err != nil {
-		return "", fmt.Errorf("decode hover contents: %w", err)
+		return HoverText{}, fmt.Errorf("decode hover contents: %w", err)
 	}
-	return strings.TrimSpace(text), nil
+	var markup struct {
+		Kind string `json:"kind"`
+	}
+	markdown := len(wire.Contents) > 0 && wire.Contents[0] == '{' &&
+		json.Unmarshal(wire.Contents, &markup) == nil && markup.Kind == "markdown"
+	return HoverText{Text: strings.TrimSpace(text), Markdown: markdown}, nil
 }
 
 // markedText reads hover contents: MarkupContent, a MarkedString (a string

@@ -55,7 +55,9 @@ editing, EditorConfig support, and availability-aware AI autocomplete.
   files also open in `tuck lsp` (`internal/ui/tuck.go`), one process per
   repository. A file's link to each server keeps its own version and
   diagnostics, which are merged and drawn as wavy underlines. Ctrl+K Ctrl+I
-  shows hover and Ctrl+. code actions, in popovers at the caret. A tuck
+  shows hover and Ctrl+. code actions, in popovers at the caret. e asks
+  tuck for `command:` links in its Markdown hover; the popover runs a link
+  only on the server that sent it, and only a command that server lists. A tuck
   private copy (under `$XDG_RUNTIME_DIR/tuck`) holds plaintext secrets: it
   talks only to the tuck process that opened it, and never reaches the
   session, recent files or AI. Never log a server message or document text.
